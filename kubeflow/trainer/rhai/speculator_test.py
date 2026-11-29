@@ -237,6 +237,39 @@ def test_speculator_trainer_initialization():
     print("test execution complete")
 
 
+def test_speculator_trainer_accepts_dflash():
+    """Test that DFLASH is accepted as a supported speculator type."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        training_resources={"nvidia.com/gpu": 1},
+        speculator_type=SpeculatorType.DFLASH,
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    assert trainer.speculator_type == SpeculatorType.DFLASH
+
+
+@pytest.mark.parametrize("speculator_type", [SpeculatorType.MTP, SpeculatorType.PEAGLE])
+def test_speculator_trainer_rejects_unsupported_speculator_types(speculator_type):
+    """Test that speculator types without implementation remain unsupported."""
+    with pytest.raises(
+        NotImplementedError,
+        match=f"Speculator type '{speculator_type.value}' is not yet supported",
+    ):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            speculator_type=speculator_type,
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/arrow_dataset",
+            output_dir="pvc://test-pvc/output",
+        )
+
+
 def test_speculator_trainer_with_custom_config():
     """Test SpeculativeDecodingTrainer with custom configuration."""
     print("Executing test: SpeculativeDecodingTrainer with custom configuration")

@@ -317,10 +317,14 @@ class SpeculativeDecodingTrainer:
                 f"Currently supported modes: {', '.join(m.value for m in supported_modes)}."
             )
 
-        if self.speculator_type != SpeculatorType.EAGLE3:
+        if self.speculator_type not in (
+            SpeculatorType.EAGLE3,
+            SpeculatorType.DFLASH,
+        ):
             raise NotImplementedError(
                 f"Speculator type '{self.speculator_type.value}' is not yet supported. "
-                f"Currently only '{SpeculatorType.EAGLE3.value}' is supported."
+                f"Currently only '{SpeculatorType.EAGLE3.value}' and "
+                f"'{SpeculatorType.DFLASH.value}' are supported."
             )
 
         _uses_external_vllm = self.vllm_endpoint is not None
