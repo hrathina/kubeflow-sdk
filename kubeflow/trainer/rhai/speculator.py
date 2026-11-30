@@ -15,8 +15,8 @@
 """SpeculativeDecodingTrainer for custom draft model training via the speculators library.
 
 This module provides the SpeculativeDecodingTrainer and SpeculatorConfig dataclasses
-for training speculative decoding draft models (e.g., Eagle3) using the speculators
-library. Supports TRAIN_ONLY and DATA_ONLY modes.
+for training speculative decoding draft models (Eagle3 and DFlash) using the speculators
+library. Supports TRAIN_ONLY, DATA_ONLY, OFFLINE, and ONLINE modes.
 """
 
 from dataclasses import dataclass, field
@@ -159,7 +159,8 @@ class SpeculatorConfig:
     """Advanced configuration for speculator training.
 
     Args:
-        num_layers: Number of draft model layers (default: 1).
+        num_layers: Number of draft model layers (default: 1). For DFlash, this is the
+            Qwen3-style draft layer count.
         ttt_steps: Test-time training steps (default: 3).
         norm_before_residual: Apply normalization before residual connection (default: True).
         norm_before_fc: Apply normalization before fully-connected layer (default: False).
@@ -182,6 +183,13 @@ class SpeculatorConfig:
             extraction (default: 4).
         target_layer_ids: Specific layer IDs for hidden state extraction. When ``None``,
             auto-selected from the verifier model architecture.
+        dflash_block_size: Number of positions predicted per DFlash block (default: 8).
+        dflash_max_anchors: Maximum DFlash anchor positions per sequence (default: 256).
+        dflash_mask_token_id: Optional DFlash mask token ID. When ``None``, resolved from
+            the verifier tokenizer.
+        dflash_loss_fn: DFlash training loss name (default: ``"ce"``).
+        dflash_sliding_window_non_causal: Use bidirectional attention in DFlash sliding
+            window layers (default: False).
         from_pretrained: Path to a pretrained draft model to resume training from.
         vllm_speculative_config: vLLM speculative-decoding overrides for the managed sidecar.
             This is separate from the speculator's training and data-generation settings.
@@ -203,11 +211,16 @@ class SpeculatorConfig:
     resume_from_checkpoint: bool = False
     datagen_concurrency: int = 4
     target_layer_ids: list[int] | None = None
+    dflash_block_size: int = 8
+    dflash_max_anchors: int = 256
+    dflash_mask_token_id: int | None = None
+    dflash_loss_fn: str = "ce"
+    dflash_sliding_window_non_causal: bool = False
     from_pretrained: str | None = None
     vllm_speculative_config: VLLMSpeculativeConfig | None = None
 
     def __post_init__(self) -> None:
-        """Validate the nested vLLM configuration."""
+        """Validate nested vLLM and DFlash configuration."""
         if self.vllm_speculative_config is not None and not isinstance(
             self.vllm_speculative_config, VLLMSpeculativeConfig
         ):
@@ -217,6 +230,29 @@ class SpeculatorConfig:
                 "for example: VLLMSpeculativeConfig(max_model_len=2048)."
             )
 
+        if (
+            isinstance(self.dflash_block_size, bool)
+            or not isinstance(self.dflash_block_size, int)
+            or self.dflash_block_size < 2
+        ):
+            raise ValueError("config.dflash_block_size must be an integer of at least 2.")
+        if (
+            isinstance(self.dflash_max_anchors, bool)
+            or not isinstance(self.dflash_max_anchors, int)
+            or self.dflash_max_anchors < 1
+        ):
+            raise ValueError("config.dflash_max_anchors must be a positive integer.")
+        if self.dflash_mask_token_id is not None and (
+            isinstance(self.dflash_mask_token_id, bool)
+            or not isinstance(self.dflash_mask_token_id, int)
+            or self.dflash_mask_token_id < 0
+        ):
+            raise ValueError("config.dflash_mask_token_id must be a non-negative integer or None.")
+        if not isinstance(self.dflash_loss_fn, str) or not self.dflash_loss_fn:
+            raise ValueError("config.dflash_loss_fn must be a non-empty string.")
+        if not isinstance(self.dflash_sliding_window_non_causal, bool):
+            raise ValueError("config.dflash_sliding_window_non_causal must be a boolean.")
+
 
 @dataclass
 class SpeculativeDecodingTrainer:
@@ -225,8 +261,8 @@ class SpeculativeDecodingTrainer:
     Args:
         verifier_model: HuggingFace model ID (e.g. ``"meta-llama/Llama-3.1-8B-Instruct"``)
             or PVC URI (``pvc://<name>/<path>``) pointing to a pre-downloaded model.
-        mode: Training mode (TRAIN_ONLY or DATA_ONLY).
-        speculator_type: Draft model architecture (default: EAGLE3).
+        mode: Training mode (TRAIN_ONLY, DATA_ONLY, OFFLINE, or ONLINE).
+        speculator_type: Draft model architecture (EAGLE3 or DFLASH; default: EAGLE3).
         hidden_states_path: PVC URI (``pvc://<name>/<path>``) to pre-extracted hidden states
             (required for TRAIN_ONLY).
         data_path: PVC URI (``pvc://<name>/<path>``) to preprocessed Arrow dataset
@@ -581,9 +617,7 @@ class SpeculativeDecodingTrainer:
 
         if self.config is not None and self.config.from_pretrained is not None:
             raise NotImplementedError(
-                "config.from_pretrained is not yet supported. "
-                "Eagle3DraftModel.from_training_args() does not implement checkpoint "
-                "resumption from a pretrained draft model."
+                "config.from_pretrained is not yet supported by SpeculativeDecodingTrainer."
             )
 
         if not isinstance(self.metrics_port, int):
@@ -709,7 +743,8 @@ class SpeculativeDecodingTrainer:
             raise ValueError(
                 f"config.target_layer_ids must have exactly 4 layers, "
                 f"got {len(cfg.target_layer_ids)}: {cfg.target_layer_ids}. "
-                f"Eagle3 training requires 4 layers (3 as input + 1 for target distribution)."
+                "Hidden-state extraction requires three draft context layers plus "
+                "the verifier's final layer for target distributions."
             )
 
 
@@ -859,6 +894,140 @@ def _setup_eagle3_model(
     if target_layer_ids is not None:
         from_training_kwargs["target_layer_ids"] = target_layer_ids
     model = Eagle3DraftModel.from_training_args(verifier_config, **from_training_kwargs)
+
+    return model, verifier_config
+
+
+def _setup_dflash_model(
+    verifier_model: str,
+    data_path: str,
+    draft_vocab_size: int | None,
+    num_layers: int,
+    target_layer_ids: list[int],
+    block_size: int,
+    max_anchors: int,
+    mask_token_id: int | None,
+    sliding_window_non_causal: bool,
+    is_distributed: bool = False,
+    rank: int = 0,
+):
+    """Build a DFlash draft model and its Qwen3-style decoder config.
+
+    The vLLM extraction data contains three auxiliary states followed by the
+    verifier's final hidden state. DFlash consumes the three auxiliary states;
+    the final state is used to construct verifier-logit training targets.
+    """
+    import copy
+    import inspect
+    import os
+    from pathlib import Path
+
+    import numpy as np
+    from speculators.models.dflash.core import DFlashDraftModel
+    from speculators.train.utils import resolve_mask_token_id
+    from speculators.train.vocab_mapping import build_vocab_mappings_from_distribution
+    import torch
+    from transformers import AutoConfig
+    from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+    if num_layers < 1:
+        raise ValueError(f"DFlash num_layers must be positive, got {num_layers}.")
+    if len(target_layer_ids) != 3:
+        raise ValueError(f"DFlash requires 3 auxiliary target layers, got {target_layer_ids}.")
+
+    verifier_config = AutoConfig.from_pretrained(
+        verifier_model,
+        trust_remote_code=False,
+        token=os.environ.get("HF_TOKEN"),
+    )
+    if hasattr(verifier_config, "text_config"):
+        verifier_config = verifier_config.text_config
+    target_vocab_size = verifier_config.vocab_size
+
+    if getattr(verifier_config, "model_type", None) == "qwen3":
+        draft_config = copy.deepcopy(verifier_config)
+    else:
+        qwen3_fields = inspect.signature(Qwen3Config).parameters
+        verifier_values = verifier_config.to_dict()
+        draft_values = {key: value for key, value in verifier_values.items() if key in qwen3_fields}
+        hidden_size = verifier_config.hidden_size
+        num_attention_heads = verifier_config.num_attention_heads
+        draft_values.update(
+            {
+                "architectures": ["Qwen3ForCausalLM"],
+                "vocab_size": target_vocab_size,
+                "hidden_size": hidden_size,
+                "intermediate_size": getattr(verifier_config, "intermediate_size", None)
+                or hidden_size * 4,
+                "num_attention_heads": num_attention_heads,
+                "num_key_value_heads": getattr(verifier_config, "num_key_value_heads", None)
+                or num_attention_heads,
+                "head_dim": getattr(verifier_config, "head_dim", None)
+                or hidden_size // num_attention_heads,
+                "hidden_act": getattr(verifier_config, "hidden_act", None) or "silu",
+                "max_position_embeddings": getattr(verifier_config, "max_position_embeddings", None)
+                or 8192,
+                "initializer_range": getattr(verifier_config, "initializer_range", None) or 0.02,
+                "rms_norm_eps": getattr(verifier_config, "rms_norm_eps", None) or 1e-6,
+            }
+        )
+        draft_config = Qwen3Config(**draft_values)
+
+    layer_types = list(getattr(draft_config, "layer_types", None) or [])
+    if layer_types:
+        layer_types = (layer_types * ((num_layers + len(layer_types) - 1) // len(layer_types)))[
+            :num_layers
+        ]
+    else:
+        layer_types = ["full_attention"] * num_layers
+    draft_config.num_hidden_layers = num_layers
+    draft_config.layer_types = layer_types
+    if hasattr(draft_config, "max_window_layers"):
+        draft_config.max_window_layers = min(draft_config.max_window_layers, num_layers)
+    if hasattr(draft_config, "use_sliding_window"):
+        draft_config.use_sliding_window = "sliding_attention" in layer_types
+
+    resolved_draft_vocab = draft_vocab_size or min(8192, target_vocab_size)
+    d2t_path = Path(data_path) / "d2t.npy"
+    t2d_path = Path(data_path) / "t2d.npy"
+    d2t = None
+    t2d = None
+    if resolved_draft_vocab < target_vocab_size:
+        if not (d2t_path.exists() and t2d_path.exists()) and rank == 0:
+            token_freq_path = Path(data_path) / "token_freq.pt"
+            token_freq_dict = torch.load(str(token_freq_path), weights_only=True)
+            d2t, t2d = build_vocab_mappings_from_distribution(
+                token_freq_dict=token_freq_dict,
+                draft_vocab_size=resolved_draft_vocab,
+                target_vocab_size=target_vocab_size,
+            )
+            np.save(str(d2t_path), d2t.cpu().numpy())
+            np.save(str(t2d_path), t2d.cpu().numpy())
+        if is_distributed:
+            torch.distributed.barrier()
+        d2t = torch.from_numpy(np.load(str(d2t_path)))
+        t2d = torch.from_numpy(np.load(str(t2d_path)))
+        resolved_draft_vocab = len(d2t)
+    else:
+        resolved_draft_vocab = target_vocab_size
+
+    resolved_mask_token_id = resolve_mask_token_id(
+        verifier_model,
+        target_vocab_size,
+        mask_token_id,
+    )
+    model = DFlashDraftModel.from_training_args(
+        verifier_config=draft_config,
+        t2d=t2d,
+        d2t=d2t,
+        draft_vocab_size=resolved_draft_vocab,
+        block_size=block_size,
+        max_anchors=max_anchors,
+        target_layer_ids=target_layer_ids,
+        verifier_name_or_path=verifier_model,
+        mask_token_id=resolved_mask_token_id,
+        sliding_window_non_causal=sliding_window_non_causal,
+    )
 
     return model, verifier_config
 
@@ -1174,6 +1343,12 @@ def _speculator_train_only(
     resume_from_checkpoint: bool = False,
     from_pretrained: str | None = None,
     target_layer_ids: list[int] | None = None,
+    speculator_type: str = "eagle3",
+    dflash_block_size: int = 8,
+    dflash_max_anchors: int = 256,
+    dflash_mask_token_id: int | None = None,
+    dflash_loss_fn: str = "ce",
+    dflash_sliding_window_non_causal: bool = False,
 ) -> None:
     """Training function injected into pods via inspect.getsource().
 
@@ -1185,12 +1360,10 @@ def _speculator_train_only(
 
     if "_set_phase" in globals():
         _set_phase("initializing", 0)  # noqa: F821
-    from speculators.models.eagle3.data import shift_batch
     from speculators.train.data import ArrowDataset, create_collate_fn
     from speculators.train.distributed_batch_sampler import (
         MultipackDistributedBatchSamplerV2,
     )
-    from speculators.train.noise_transforms import AddUniformNoise
     from speculators.train.trainer import Trainer, TrainerConfig
     import torch
     from torch.utils.data import DataLoader
@@ -1212,26 +1385,62 @@ def _speculator_train_only(
         if not torch.distributed.is_initialized():
             torch.distributed.init_process_group(backend="nccl")
 
-    model, verifier_config = _setup_eagle3_model(
-        verifier_model=verifier_model,
-        data_path=data_path,
-        draft_vocab_size=draft_vocab_size,
-        num_layers=num_layers,
-        ttt_steps=ttt_steps,
-        norm_before_residual=norm_before_residual,
-        norm_before_fc=norm_before_fc,
-        embed_requires_grad=embed_requires_grad,
-        target_layer_ids=target_layer_ids,
-        is_distributed=is_distributed,
-        rank=rank,
-    )
+    if speculator_type == "dflash":
+        from speculators.models.dflash.core import DFlashDraftModel
+
+        if target_layer_ids is None or len(target_layer_ids) != 4:
+            raise ValueError(
+                "DFlash requires three auxiliary target layers plus the final "
+                "verifier layer in config.target_layer_ids."
+            )
+        model_target_layer_ids = target_layer_ids[:-1]
+        model, verifier_config = _setup_dflash_model(
+            verifier_model=verifier_model,
+            data_path=data_path,
+            draft_vocab_size=draft_vocab_size,
+            num_layers=num_layers,
+            target_layer_ids=model_target_layer_ids,
+            block_size=dflash_block_size,
+            max_anchors=dflash_max_anchors,
+            mask_token_id=dflash_mask_token_id,
+            sliding_window_non_causal=dflash_sliding_window_non_causal,
+            is_distributed=is_distributed,
+            rank=rank,
+        )
+        train_transform = None
+        train_call_kwargs, val_call_kwargs = DFlashDraftModel.get_trainer_kwargs(
+            loss_fn=dflash_loss_fn
+        )
+    elif speculator_type == "eagle3":
+        from speculators.models.eagle3.data import shift_batch
+        from speculators.train.noise_transforms import AddUniformNoise
+
+        model, verifier_config = _setup_eagle3_model(
+            verifier_model=verifier_model,
+            data_path=data_path,
+            draft_vocab_size=draft_vocab_size,
+            num_layers=num_layers,
+            ttt_steps=ttt_steps,
+            norm_before_residual=norm_before_residual,
+            norm_before_fc=norm_before_fc,
+            embed_requires_grad=embed_requires_grad,
+            target_layer_ids=target_layer_ids,
+            is_distributed=is_distributed,
+            rank=rank,
+        )
+        model_target_layer_ids = target_layer_ids or []
+        train_transform = AddUniformNoise()
+        train_call_kwargs = {"shift_fn": shift_batch}
+        val_call_kwargs = {"shift_fn": shift_batch}
+    else:
+        raise NotImplementedError(f"Speculator type {speculator_type!r} is not supported.")
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
     collate_fn = create_collate_fn(
         max_len,
         verifier_config.hidden_size,
-        num_target_layers=len(target_layer_ids),
+        num_target_layers=len(model_target_layer_ids),
         dtype=hs_dtype,
     )
 
@@ -1241,7 +1450,7 @@ def _speculator_train_only(
         hidden_states_path=hidden_states_path,
         split_ratio=0.9,
         on_missing="skip",
-        transform=AddUniformNoise(),
+        transform=train_transform,
         hidden_states_dtype=hs_dtype,
     )
     val_dataset = ArrowDataset(
@@ -1286,8 +1495,8 @@ def _speculator_train_only(
         resume_from_checkpoint=resume_from_checkpoint,
         is_distributed=is_distributed,
         local_rank=local_rank,
-        train_call_kwargs={"shift_fn": shift_batch},
-        val_call_kwargs={"shift_fn": shift_batch},
+        train_call_kwargs=train_call_kwargs,
+        val_call_kwargs=val_call_kwargs,
         scheduler_type=scheduler_type,
         scheduler_warmup_steps=scheduler_warmup_steps,
         scheduler_total_steps=scheduler_total_steps,
@@ -1319,12 +1528,13 @@ def _speculator_train_only(
     trainer = Trainer(model, config, train_loader, val_loader)
     trainer.run_training()
 
-    # Set config.json for inference (remove 4th layer, set target_hidden_size)
-    _update_draft_config_for_inference(
-        save_path=save_path,
-        target_hidden_size=verifier_config.hidden_size,
-        rank=rank,
-    )
+    if speculator_type == "eagle3":
+        # Set Eagle3 config.json for inference (remove 4th layer, set target_hidden_size).
+        _update_draft_config_for_inference(
+            save_path=save_path,
+            target_hidden_size=verifier_config.hidden_size,
+            rank=rank,
+        )
 
     if "_set_phase" in globals():
         _set_phase("complete", 100)  # noqa: F821
@@ -1358,6 +1568,12 @@ def _speculator_online(
     target_layer_ids: list[int] | None = None,
     vllm_endpoint: str = "http://localhost:8234/v1",
     vllm_readiness_timeout_minutes: int = 60,
+    speculator_type: str = "eagle3",
+    dflash_block_size: int = 8,
+    dflash_max_anchors: int = 256,
+    dflash_mask_token_id: int | None = None,
+    dflash_loss_fn: str = "ce",
+    dflash_sliding_window_non_causal: bool = False,
 ) -> None:
     """Online training function injected into pods via inspect.getsource().
 
@@ -1404,7 +1620,6 @@ def _speculator_online(
     if "_set_phase" in globals():
         _set_phase("setting_up_model", 12)  # noqa: F821
 
-    from speculators.models.eagle3.data import shift_batch
     from speculators.train.data import ArrowDataset, create_collate_fn
     from speculators.train.trainer import Trainer, TrainerConfig
     import torch
@@ -1417,26 +1632,59 @@ def _speculator_online(
         torch.cuda.set_device(local_rank)
         if not torch.distributed.is_initialized():
             torch.distributed.init_process_group(backend="nccl")
-    model, verifier_config = _setup_eagle3_model(
-        verifier_model=verifier_model,
-        data_path=data_dir,
-        draft_vocab_size=draft_vocab_size,
-        num_layers=num_layers,
-        ttt_steps=ttt_steps,
-        norm_before_residual=norm_before_residual,
-        norm_before_fc=norm_before_fc,
-        embed_requires_grad=embed_requires_grad,
-        target_layer_ids=target_layer_ids,
-        is_distributed=is_distributed,
-        rank=rank,
-    )
+    if speculator_type == "dflash":
+        from speculators.models.dflash.core import DFlashDraftModel
+
+        if target_layer_ids is None or len(target_layer_ids) != 4:
+            raise ValueError(
+                "DFlash requires three auxiliary target layers plus the final "
+                "verifier layer in config.target_layer_ids."
+            )
+        model_target_layer_ids = target_layer_ids[:-1]
+        model, verifier_config = _setup_dflash_model(
+            verifier_model=verifier_model,
+            data_path=data_dir,
+            draft_vocab_size=draft_vocab_size,
+            num_layers=num_layers,
+            target_layer_ids=model_target_layer_ids,
+            block_size=dflash_block_size,
+            max_anchors=dflash_max_anchors,
+            mask_token_id=dflash_mask_token_id,
+            sliding_window_non_causal=dflash_sliding_window_non_causal,
+            is_distributed=is_distributed,
+            rank=rank,
+        )
+        train_call_kwargs, val_call_kwargs = DFlashDraftModel.get_trainer_kwargs(
+            loss_fn=dflash_loss_fn
+        )
+    elif speculator_type == "eagle3":
+        from speculators.models.eagle3.data import shift_batch
+
+        model, verifier_config = _setup_eagle3_model(
+            verifier_model=verifier_model,
+            data_path=data_dir,
+            draft_vocab_size=draft_vocab_size,
+            num_layers=num_layers,
+            ttt_steps=ttt_steps,
+            norm_before_residual=norm_before_residual,
+            norm_before_fc=norm_before_fc,
+            embed_requires_grad=embed_requires_grad,
+            target_layer_ids=target_layer_ids,
+            is_distributed=is_distributed,
+            rank=rank,
+        )
+        model_target_layer_ids = target_layer_ids or []
+        train_call_kwargs = {"shift_fn": shift_batch}
+        val_call_kwargs = {"shift_fn": shift_batch}
+    else:
+        raise NotImplementedError(f"Speculator type {speculator_type!r} is not supported.")
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
     collate_fn = create_collate_fn(
         max_len,
         verifier_config.hidden_size,
-        num_target_layers=len(target_layer_ids),
+        num_target_layers=len(model_target_layer_ids),
         dtype=hs_dtype,
     )
 
@@ -1490,8 +1738,8 @@ def _speculator_online(
         resume_from_checkpoint=resume_from_checkpoint,
         is_distributed=is_distributed,
         local_rank=local_rank,
-        train_call_kwargs={"shift_fn": shift_batch},
-        val_call_kwargs={"shift_fn": shift_batch},
+        train_call_kwargs=train_call_kwargs,
+        val_call_kwargs=val_call_kwargs,
         scheduler_type=scheduler_type,
         scheduler_warmup_steps=scheduler_warmup_steps,
         scheduler_total_steps=scheduler_total_steps,
@@ -1523,12 +1771,13 @@ def _speculator_online(
     trainer = Trainer(model, config, train_loader, val_loader)
     trainer.run_training()
 
-    # Set config.json for inference (remove 4th layer, set target_hidden_size)
-    _update_draft_config_for_inference(
-        save_path=output_dir,
-        target_hidden_size=verifier_config.hidden_size,
-        rank=rank,
-    )
+    if speculator_type == "eagle3":
+        # Set Eagle3 config.json for inference (remove 4th layer, set target_hidden_size).
+        _update_draft_config_for_inference(
+            save_path=output_dir,
+            target_hidden_size=verifier_config.hidden_size,
+            rank=rank,
+        )
 
     if "_set_phase" in globals():
         _set_phase("complete", 100)  # noqa: F821
@@ -1649,9 +1898,12 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         script += "\n\n"
 
     if needs_model_helper:
-        script += textwrap.dedent(inspect.getsource(_setup_eagle3_model))
-        script += "\n\n"
-        script += textwrap.dedent(inspect.getsource(_update_draft_config_for_inference))
+        if trainer.speculator_type == SpeculatorType.DFLASH:
+            script += textwrap.dedent(inspect.getsource(_setup_dflash_model))
+        else:
+            script += textwrap.dedent(inspect.getsource(_setup_eagle3_model))
+            script += "\n\n"
+            script += textwrap.dedent(inspect.getsource(_update_draft_config_for_inference))
         script += "\n\n"
 
     needs_regen = needs_data or needs_online
@@ -1760,6 +2012,12 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    resume_from_checkpoint={cfg.resume_from_checkpoint!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    speculator_type={trainer.speculator_type.value!r},\n"
+        f"    dflash_block_size={cfg.dflash_block_size!r},\n"
+        f"    dflash_max_anchors={cfg.dflash_max_anchors!r},\n"
+        f"    dflash_mask_token_id={cfg.dflash_mask_token_id!r},\n"
+        f"    dflash_loss_fn={cfg.dflash_loss_fn!r},\n"
+        f"    dflash_sliding_window_non_causal={cfg.dflash_sliding_window_non_causal!r},\n"
         f")\n"
     )
 
@@ -1790,6 +2048,12 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    regenerate_responses={trainer.regenerate_responses!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    speculator_type={trainer.speculator_type.value!r},\n"
+        f"    dflash_block_size={cfg.dflash_block_size!r},\n"
+        f"    dflash_max_anchors={cfg.dflash_max_anchors!r},\n"
+        f"    dflash_mask_token_id={cfg.dflash_mask_token_id!r},\n"
+        f"    dflash_loss_fn={cfg.dflash_loss_fn!r},\n"
+        f"    dflash_sliding_window_non_causal={cfg.dflash_sliding_window_non_causal!r},\n"
         f"    vllm_endpoint={VLLM_SIDECAR_ENDPOINT!r},\n"
         f"    vllm_readiness_timeout_minutes={trainer.vllm_readiness_timeout_minutes!r},\n"
         f")\n"
