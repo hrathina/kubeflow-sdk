@@ -188,6 +188,27 @@ def _create_checkpoint_instrumentation(checkpoint_config: dict) -> tuple:
             """Return True if checkpoint requested."""
             return self.checkpoint_requested
 
+        def sync_checkpoint_requested(self) -> bool:
+            """Agree across all ranks on whether to checkpoint now.
+
+            SIGTERM is delivered to each rank's process independently, and Python
+            only runs the signal handler once the main thread returns from any
+            in-flight collective. Without this rendezvous, a rank that already saw
+            SIGTERM can enter the checkpoint save (and its own collectives) while a
+            peer rank that hasn't seen it yet moves on to the next training step's
+            collectives, which RCCL/NCCL reports as a collective-ordering violation.
+            Calling this every step, regardless of the local flag, keeps all ranks
+            in lockstep on the decision before any of them saves.
+            """
+            local_flag = 1 if self.checkpoint_requested else 0
+            if dist.is_available() and dist.is_initialized():
+                device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+                flag_tensor = torch.tensor([local_flag], device=device)
+                dist.all_reduce(flag_tensor, op=dist.ReduceOp.MAX)
+                local_flag = int(flag_tensor.item())
+            self.checkpoint_requested = bool(local_flag)
+            return self.checkpoint_requested
+
     class JITCheckpointCallback(TrainerCallback):
         """Transformers callback that integrates JIT checkpointing with trainer lifecycle."""
 
@@ -686,13 +707,13 @@ def _create_checkpoint_instrumentation(checkpoint_config: dict) -> tuple:
                 control.should_training_stop = True
 
         def on_step_end(self, args, state, control, **kwargs):
-            if self.jit_manager and self.jit_manager.checkpoint_in_progress():
+            if self.jit_manager and self.jit_manager.sync_checkpoint_requested():
                 self.jit_manager._save_jit_checkpoint()
                 control.should_save = False
                 control.should_training_stop = True
 
         def on_epoch_end(self, args, state, control, **kwargs):
-            if self.jit_manager and self.jit_manager.checkpoint_in_progress():
+            if self.jit_manager and self.jit_manager.sync_checkpoint_requested():
                 self.jit_manager._save_jit_checkpoint()
                 control.should_save = False
                 control.should_training_stop = True

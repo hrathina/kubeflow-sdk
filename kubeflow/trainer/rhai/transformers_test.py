@@ -4179,6 +4179,220 @@ print("TEST_COMPLETE=True")
     print("test execution complete")
 
 
+def test_jit_checkpoint_cross_rank_sync(tmp_path):
+    """Test sync_checkpoint_requested() reaches a group decision across ranks.
+
+    Regression test for the rank-desync bug: SIGTERM lands on only one rank,
+    so a rank with no local request must still learn about it (and save
+    together) once a peer's request is reflected via the collective, and must
+    not save at all when no rank in the group requested a checkpoint.
+    """
+    print("Executing test: JIT checkpoint cross-rank sync")
+
+    import subprocess
+    import sys
+
+    output_dir = tmp_path / "checkpoints"
+
+    checkpoint_code, _ = get_jit_checkpoint_injection_code(
+        output_dir=str(output_dir),
+        enable_jit_checkpoint=True,
+    )
+
+    torch_stub = """
+class ReduceOp:
+    MAX = "MAX"
+
+ALL_REDUCE_CALLS = []
+PEER_FLAG = 0
+
+class _FakeTensor:
+    def __init__(self, data, device=None):
+        self._data = list(data)
+
+    def item(self):
+        return self._data[0]
+
+def tensor(data, device=None):
+    return _FakeTensor(data, device=device)
+
+class distributed:
+    ReduceOp = ReduceOp
+
+    @staticmethod
+    def is_available():
+        return True
+
+    @staticmethod
+    def is_initialized():
+        return True
+
+    @staticmethod
+    def barrier(device_ids=None):
+        pass
+
+    @staticmethod
+    def all_reduce(tensor, op=None):
+        ALL_REDUCE_CALLS.append(tensor._data[0])
+        tensor._data[0] = max(tensor._data[0], PEER_FLAG)
+
+class cuda:
+    @staticmethod
+    def is_available():
+        return False
+"""
+
+    transformers_stub = """
+class TrainerCallback:
+    pass
+
+class trainer_utils:
+    PREFIX_CHECKPOINT_DIR = "checkpoint"
+
+PREFIX_CHECKPOINT_DIR = "checkpoint"
+
+class TrainerState:
+    def __init__(self):
+        self.global_step = 50
+        self.is_world_process_zero = True
+
+class TrainingArguments:
+    def __init__(self):
+        self.local_process_index = 0
+
+class CallbackHandler:
+    def on_save(self, args, state, control):
+        pass
+
+class Trainer:
+    def __init__(self, *args, **kwargs):
+        self.state = TrainerState()
+        self.args = TrainingArguments()
+        self.model = type('MockModel', (), {'parameters': lambda self: []})()
+        self.callback_handler = CallbackHandler()
+        self._save_checkpoint_called = False
+
+    def _get_output_dir(self, trial=None):
+        return OUTPUT_DIR
+
+    def _save_checkpoint(self, model, trial=None):
+        self._save_checkpoint_called = True
+
+    def train(self, resume_from_checkpoint=None):
+        return {"train_called": True}
+"""
+
+    test_file = tmp_path / "test_cross_rank_sync.py"
+    test_code = f"""
+import os
+import sys
+import types
+
+OUTPUT_DIR = r"{output_dir}"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+torch_module = types.ModuleType('torch')
+exec('''{torch_stub}''', torch_module.__dict__)
+sys.modules['torch'] = torch_module
+sys.modules['torch.distributed'] = torch_module.distributed
+
+transformers_module = types.ModuleType('transformers')
+exec('''{transformers_stub}''', transformers_module.__dict__)
+sys.modules['transformers'] = transformers_module
+
+trainer_utils_module = types.ModuleType('transformers.trainer_utils')
+trainer_utils_module.PREFIX_CHECKPOINT_DIR = "checkpoint"
+sys.modules['transformers.trainer_utils'] = trainer_utils_module
+
+{checkpoint_code}
+
+from transformers import Trainer, TrainerCallback, TrainingArguments, TrainerState
+
+callback_class = None
+for name, obj in list(globals().items()):
+    if isinstance(obj, type) and issubclass(obj, TrainerCallback) and name != 'TrainerCallback':
+        callback_class = obj
+        break
+
+if not callback_class:
+    print("ERROR: JITCheckpointCallback not found")
+    sys.exit(1)
+
+class MockControl:
+    should_save = True
+    should_training_stop = False
+
+def make_callback():
+    trainer = Trainer(None, TrainingArguments())
+    trainer._get_output_dir = lambda trial=None: OUTPUT_DIR
+    cb = callback_class()
+    cb._trainer_ref = trainer
+    cb.on_train_begin(TrainingArguments(), TrainerState(), None)
+    return cb, trainer
+
+args = TrainingArguments()
+state = TrainerState()
+
+# --- Case 1: this rank got no SIGTERM, but a peer did (simulated via all_reduce) ---
+torch_module.PEER_FLAG = 1
+callback, trainer = make_callback()
+assert callback.jit_manager.checkpoint_requested is False, "local rank should start unset"
+
+control = MockControl()
+control.should_save = True
+control.should_training_stop = False
+callback.on_step_end(args, state, control)
+
+assert torch_module.ALL_REDUCE_CALLS, "all_reduce must be called even without a local request"
+assert torch_module.ALL_REDUCE_CALLS[-1] == 0, "this rank's local flag going in should be 0"
+assert trainer._save_checkpoint_called is True, (
+    "rank must save once the group agrees, even without its own SIGTERM"
+)
+assert control.should_training_stop is True
+assert control.should_save is False
+print("PEER_REQUEST_ADOPTED=PASS")
+
+# --- Case 2: nobody in the group requested a checkpoint ---
+torch_module.ALL_REDUCE_CALLS.clear()
+torch_module.PEER_FLAG = 0
+callback2, trainer2 = make_callback()
+
+control2 = MockControl()
+control2.should_save = True
+control2.should_training_stop = False
+callback2.on_step_end(args, state, control2)
+
+assert torch_module.ALL_REDUCE_CALLS, "all_reduce must still run every step"
+assert trainer2._save_checkpoint_called is False, (
+    "must not save when no rank in the group requested a checkpoint"
+)
+assert control2.should_training_stop is False
+assert control2.should_save is True
+print("NO_REQUEST_NO_SAVE=PASS")
+
+print("TEST_COMPLETE=True")
+"""
+
+    test_file.write_text(test_code)
+
+    result = subprocess.run(
+        [sys.executable, str(test_file)], capture_output=True, text=True, timeout=10
+    )
+
+    output = result.stdout
+    print(f"Test output:\n{output}")
+
+    if result.returncode != 0:
+        print(f"Test stderr:\n{result.stderr}")
+
+    assert result.returncode == 0, f"Execution failed: {result.stderr}"
+    assert "PEER_REQUEST_ADOPTED=PASS" in output
+    assert "NO_REQUEST_NO_SAVE=PASS" in output
+    assert "TEST_COMPLETE=True" in output
+
+    print("test execution complete")
+
+
 def test_find_latest_checkpoint_race_condition(tmp_path):
     """Test checkpoint discovery handles concurrent directory removal gracefully.
 
